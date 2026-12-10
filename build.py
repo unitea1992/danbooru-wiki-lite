@@ -6,12 +6,12 @@
   2. quick_check / FTS integrity-check / 件数検査（前回の95%以上）を通す。
   3. meta を書き、user_version を設定してから os.replace で原子的に差し替える。
   4. 成功後に限り、取得データの .building を正本名へ昇格させる。
-多重起動はロックファイル（fcntl.flock）で防ぐ。
+多重起動はロックファイル（common.acquire_lock）で防ぐ。
 """
 import argparse, gzip, json, os, re, sqlite3, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import SCHEMA_VERSION, normalize, now_iso
+from common import SCHEMA_VERSION, acquire_lock, normalize, now_iso, ro_uri
 
 LINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
 H4_RE = re.compile(r"^h4\.\s*(.+)$", re.M)
@@ -55,17 +55,6 @@ def read_meta(data_dir):
     return {}, False
 
 
-def lock(data_dir):
-    import fcntl
-    fh = open(os.path.join(data_dir, "danbooru.lock"), "w")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("別の fetch/build が実行中です（ロック取得失敗）", file=sys.stderr)
-        sys.exit(1)
-    return fh
-
-
 def main():
     ap = argparse.ArgumentParser(description="danbooru.db を構築する")
     ap.add_argument("--data-dir", default="data")
@@ -74,7 +63,7 @@ def main():
                     help="前回件数に対する下限比（これ未満なら差し替えない）")
     args = ap.parse_args()
     os.makedirs(args.data_dir, exist_ok=True)
-    _lock = lock(args.data_dir)
+    _lock = acquire_lock(args.data_dir)
 
     building = args.db + ".building"
     if os.path.exists(building):
@@ -92,7 +81,10 @@ def main():
     CREATE TABLE tags(name TEXT PRIMARY KEY, category INTEGER,
       post_count INTEGER, is_deprecated INTEGER, source TEXT);
     CREATE TABLE tag_aliases(antecedent_name TEXT, consequent_name TEXT, status TEXT);
+    CREATE INDEX idx_aliases_antecedent ON tag_aliases(antecedent_name);
     CREATE TABLE tag_implications(antecedent_name TEXT, consequent_name TEXT, status TEXT);
+    CREATE INDEX idx_implications_antecedent ON tag_implications(antecedent_name);
+    CREATE INDEX idx_implications_consequent ON tag_implications(consequent_name);
     CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
     CREATE VIRTUAL TABLE wiki_fts USING fts5(title, body_clean,
       content='wiki', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
@@ -122,11 +114,12 @@ def main():
     counts["wiki"] = n
     counts["wiki_other_names"] = con.execute(
         "SELECT COUNT(*) FROM wiki_other_names").fetchone()[0]
-    # FTS は本文か別名のあるページだけを対象にする
+    # FTS は削除されておらず、本文か別名のあるページだけを対象にする
     con.execute("""INSERT INTO wiki_fts(rowid, title, body_clean)
       SELECT id, title, body_clean FROM wiki
-      WHERE (body IS NOT NULL AND body <> '')
-         OR id IN (SELECT wiki_id FROM wiki_other_names)""")
+      WHERE is_deleted=0
+        AND ((body IS NOT NULL AND body <> '')
+             OR id IN (SELECT wiki_id FROM wiki_other_names))""")
 
     for name, table in (("tags", "tags"), ("tag_aliases", "tag_aliases"),
                         ("tag_implications", "tag_implications")):
@@ -150,7 +143,7 @@ def main():
     # 前回 DB の件数（検査と status の増減表示用）
     prev = {}
     if os.path.exists(args.db):
-        old = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+        old = sqlite3.connect(ro_uri(args.db), uri=True)
         try:
             prev = {k: int(v) for k, v in old.execute(
                 "SELECT key, value FROM meta WHERE key LIKE 'count_%'")}

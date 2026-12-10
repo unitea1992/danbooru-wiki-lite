@@ -32,7 +32,7 @@ python3 search.py --request-json '{"action":"search","query":"メイド"}'
 | `implications` | 含意先を返す（`depth` で推移的に辿る。逆方向も返す） |
 | `wiki-links` | 本文中の `[[...]]` リンクと See also を返す |
 | `status` | 件数・構築時刻・snapshot_date・前回との増減 |
-| `export-csv` | tagcomplete 形式 CSV（`tag,category,post_count,"aliases"`）への書き出し |
+| `export-csv` | tagcomplete 形式 CSV（`tag,category,post_count,"aliases"`）への書き出し。JSON 入口では書き出し先をカレントディレクトリ直下の `.csv` ファイル名に限ります |
 
 人間用 CLI と、エージェント用の JSON 入口（`--request-json`、標準入力または引数）
 の両方があります。どちらも同じ検索コアを使います。JSON の応答形式と
@@ -42,10 +42,12 @@ python3 search.py --request-json '{"action":"search","query":"メイド"}'
 
 ```bash
 python3 tests/test_search.py
+python3 tests/test_fetch.py
 ```
 
 ネットワークなしで動きます。Danbooru の本文は同梱せず、架空のタグと Wiki で
-小さな DB を作って検索の順序と JSON の形を確かめます。
+小さな DB を作って検索の順序と JSON の形を確かめます。`test_fetch.py` は
+ループバックの擬似サーバーで再試行と取り直しの条件を確かめます。
 
 ## データについて
 
