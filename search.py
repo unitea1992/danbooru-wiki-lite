@@ -257,6 +257,10 @@ class Dict:
                     al = ",".join(sorted(aliases.get(r["name"], [])))
                     w.writerow([r["name"], r["category"], r["post_count"], al])
                     n += 1
+            # mkstemp は 0600 で作るため、従来の open() と同じく umask に従わせる
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(tmp, 0o666 & ~umask)
             os.replace(tmp, path)
         except BaseException:
             os.unlink(tmp)

@@ -4,7 +4,7 @@
 
 実行: python3 tests/test_search.py
 """
-import json, os, shutil, sqlite3, subprocess, sys, tempfile
+import json, os, shutil, sqlite3, stat, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -219,6 +219,11 @@ def check_export_csv_guard(tmp, db):
     env = request(db, {"action": "export-csv", "path": "tags.csv"}, cwd=work)
     assert env["results"][0]["rows"] == len(TAGS), env
     assert sorted(os.listdir(work)) == ["sub", "tags.csv"], os.listdir(work)
+    if os.name == "posix":
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = stat.S_IMODE(os.stat(os.path.join(work, "tags.csv")).st_mode)
+        assert mode == 0o666 & ~umask, oct(mode)
 
     # DB 自身（.csv という名前の DB、DB への symlink、人間用 CLI の DB パス）は拒否する
     db_as_csv = os.path.join(work, "dict.csv")

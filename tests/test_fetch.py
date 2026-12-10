@@ -57,6 +57,23 @@ def check_refetch_window():
             assert eastern_midnight <= datetime.fromisoformat(started), (started, param)
 
 
+def check_refetch_overrides_by_id():
+    """M-1: 窓を広げたので本収集と取り直しは毎回重なる。同じ id は1行にまとまり、取り直し側が残る。"""
+    def fake_numbered(path, params, ua, max_pages=None):
+        if "search[updated_at]" in params:
+            yield [{"id": 2, "title": "b", "rev": "new"}]
+        else:
+            yield [{"id": 2, "title": "b", "rev": "old"}, {"id": 1, "title": "a", "rev": "old"}]
+
+    with Patch(fetch, "numbered", fake_numbered), \
+            Patch(fetch, "now_iso", lambda: "2026-12-10T03:00:00+09:00"), \
+            contextlib.redirect_stdout(io.StringIO()):
+        rows, started = fetch.fetch_wiki("ua")
+    assert started == "2026-12-10T03:00:00+09:00"
+    assert rows == [{"id": 1, "title": "a", "rev": "old"},
+                    {"id": 2, "title": "b", "rev": "new"}], rows
+
+
 def check_retry_after_parsing():
     """L-2: Retry-After は秒数と HTTP 日付を読み、読めなければ既定の待ち時間にする。"""
     parse = fetch.retry_after_seconds
@@ -211,6 +228,7 @@ def check_fetch_lock():
 
 def main():
     check_refetch_window()
+    check_refetch_overrides_by_id()
     check_retry_after_parsing()
     check_retries()
     check_fetch_lock()
