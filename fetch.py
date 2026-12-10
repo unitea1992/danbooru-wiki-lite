@@ -9,22 +9,47 @@ build.py が DB 検査を通した後に行う）。既定は全件取り直し�
                    [--user-agent "..."]
 
 - Wiki は番号ページ方式（page=1..N, limit=1000, id で重複排除）。
-  本収集の後に、収集開始日以降に更新されたページを取り直して上書きする。
+  本収集の後に、収集開始日の前日以降に更新されたページを取り直して上書きする。
 - tags は ID カーソル（page=b{id}）＋ post_count>=1 の絞り込み
   （2026-11-17 にカーソルの単調性・非重複を実測確認済み）。
 - aliases / implications は status=active のみ。
 - 429 / 5xx は Retry-After を見て指数バックオフで再試行する。
 """
-import argparse, gzip, json, os, sys, time
+import argparse, email.utils, gzip, http.client, json, math, os, sys, time
 import urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import now_iso
+from common import acquire_lock, now_iso
 
 BASE = "https://danbooru.donmai.us"
 DEFAULT_UA = ("danbooru-wiki-lite/0.1.0 "
               "(+https://github.com/unitea1992/danbooru-wiki-lite)")
 LIMIT = 1000
+MAX_RETRY_AFTER = 300.0
+# urlopen は接続断（RemoteDisconnected）や不完全な応答（IncompleteRead）を
+# URLError に包まないため、HTTPException と OSError も再試行の対象にする。
+TRANSIENT_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException,
+                    json.JSONDecodeError)
+
+
+def retry_after_seconds(value, default):
+    """Retry-After（秒数または RFC 9110 の HTTP 日付）を 0〜MAX_RETRY_AFTER 秒に直す。"""
+    if not value:
+        return default
+    try:
+        secs = float(value)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return default
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        secs = (when - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(secs):
+        return default
+    return min(max(secs, 0.0), MAX_RETRY_AFTER)
 
 
 def fetch_json(path, params, ua, retries=5):
@@ -38,10 +63,9 @@ def fetch_json(path, params, ua, retries=5):
         except urllib.error.HTTPError as e:
             if e.code not in (429, 500, 502, 503, 504) or attempt == retries:
                 raise
-            wait = e.headers.get("Retry-After")
-            time.sleep(float(wait) if wait else delay)
+            time.sleep(retry_after_seconds(e.headers.get("Retry-After"), delay))
             delay *= 2
-        except (urllib.error.URLError, TimeoutError):
+        except TRANSIENT_ERRORS:
             if attempt == retries:
                 raise
             time.sleep(delay)
@@ -62,17 +86,26 @@ def numbered(path, params, ua, max_pages=None):
         time.sleep(0.2)
 
 
+def refetch_since(started):
+    """収集中の更新を取り直す search[updated_at] の値。
+
+    Danbooru は日付を米東部時間の 0:00 として読み、2026-11-29 以降は
+    `>日付` を翌日 0:00 からと解釈する。`>=前日` なら新旧どちらの解釈でも
+    東部 0:00 が JST の開始時刻より前に来る。取りすぎた分は by_id で重複を除く。
+    """
+    day_before = datetime.fromisoformat(started).date() - timedelta(days=1)
+    return ">=" + day_before.isoformat()
+
+
 def fetch_wiki(ua, max_pages=None):
     started = now_iso()
-    start_date = started[:10]
     by_id = {}
     params = {"only": "id,title,body,other_names,is_deleted,updated_at"}
     for rows in numbered("/wiki_pages.json", params, ua, max_pages):
         for r in rows:
             by_id[r["id"]] = r
         print(f"wiki page done, total={len(by_id)}", flush=True)
-    # 収集中に更新されたページの取り直し（開始日以降）
-    params2 = {**params, "search[updated_at]": f">{start_date}"}
+    params2 = {**params, "search[updated_at]": refetch_since(started)}
     refetched = 0
     for rows in numbered("/wiki_pages.json", params2, ua, max_pages):
         for r in rows:
@@ -135,7 +168,7 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.data_dir, exist_ok=True)
-    started = now_iso()
+    _lock = acquire_lock(args.data_dir)
     jobs = []
     wiki, wiki_started = fetch_wiki(args.user_agent, args.max_pages)
     jobs.append(("wiki_pages", wiki))

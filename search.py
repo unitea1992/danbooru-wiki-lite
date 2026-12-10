@@ -12,10 +12,10 @@
 JSON の応答は共通封筒形 {ok, action, results, truncated, next_offset, db}。
 エラーコードと終了コードは DESIGN 第5.1節の表に従う。
 """
-import csv, json, os, re, sqlite3, sys
+import csv, json, os, re, sqlite3, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import SCHEMA_VERSION, normalize
+from common import SCHEMA_VERSION, normalize, ro_uri
 
 DB_PATH = os.environ.get("DANBOORU_DB", "danbooru.db")
 MAX_RESPONSE = 20000
@@ -43,7 +43,8 @@ class Dict:
         if not os.path.exists(path):
             raise ApiError("db-missing", f"DB がありません: {path}",
                            "python3 fetch.py && python3 build.py を実行してください", 3)
-        self.con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        self.path = path
+        self.con = sqlite3.connect(ro_uri(path), uri=True)
         self.con.row_factory = sqlite3.Row
         uv = self.con.execute("PRAGMA user_version").fetchone()[0]
         if uv != SCHEMA_VERSION:
@@ -109,23 +110,25 @@ class Dict:
         elif self.tag_info(q)["post_count"] is not None:
             add(q, "exact")
         for r in self.con.execute(
-                "SELECT wiki_id FROM wiki_other_names WHERE normalized_name=?", (q,)):
-            w = self.con.execute("SELECT title FROM wiki WHERE id=?",
-                                 (r["wiki_id"],)).fetchone()
-            if w:
-                add(w["title"], "exact")
-        like = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                """SELECT w.title FROM wiki_other_names n JOIN wiki w ON w.id=n.wiki_id
+                   WHERE n.normalized_name=? AND w.is_deleted=0""", (q,)):
+            add(r["title"], "exact")
+        # 前方一致は範囲条件で書く。LIKE は ASCII の大小を無視するため
+        # BINARY 照合の索引を使えない（正規化済みなので結果は同じ）。
+        upper = q + "\U0010ffff"
         rows = self.con.execute(
             """SELECT w.title FROM wiki w LEFT JOIN tags t ON t.name=w.title
-               WHERE w.is_deleted=0 AND w.normalized_title LIKE ? ESCAPE '\\'
+               WHERE w.is_deleted=0
+                 AND w.normalized_title >= ? AND w.normalized_title < ?
                ORDER BY COALESCE(t.post_count,0) DESC LIMIT ?""",
-            (like + "%", limit * 3)).fetchall()
+            (q, upper, limit * 3)).fetchall()
         for r in rows:
             add(r["title"], "prefix")
         for r in self.con.execute(
                 """SELECT w.title FROM wiki_other_names n JOIN wiki w ON w.id=n.wiki_id
-                   WHERE n.normalized_name LIKE ? ESCAPE '\\' LIMIT ?""",
-                (like + "%", limit * 3)):
+                   WHERE n.normalized_name >= ? AND n.normalized_name < ?
+                     AND w.is_deleted=0 LIMIT ?""",
+                (q, upper, limit * 3)):
             add(r["title"], "prefix")
         if len(results) < limit:
             tokens = [t for t in q.split("_") if t]
@@ -134,7 +137,8 @@ class Dict:
                 try:
                     rows = self.con.execute(
                         """SELECT w.title FROM wiki_fts f JOIN wiki w ON w.id=f.rowid
-                           WHERE wiki_fts MATCH ? ORDER BY rank LIMIT ?""",
+                           WHERE wiki_fts MATCH ? AND w.is_deleted=0
+                           ORDER BY rank LIMIT ?""",
                         (match, limit * 3)).fetchall()
                     for r in rows:
                         add(r["title"], "fts")
@@ -145,7 +149,7 @@ class Dict:
                 for r in self.con.execute(
                         """SELECT w.title FROM wiki_other_names n
                            JOIN wiki w ON w.id=n.wiki_id
-                           WHERE n.name LIKE ? LIMIT ?""",
+                           WHERE n.name LIKE ? AND w.is_deleted=0 LIMIT ?""",
                         ("%" + query + "%", limit * 3)):
                     add(r["title"], "fts")
         return results
@@ -233,71 +237,146 @@ class Dict:
         return out
 
     def export_csv(self, path, min_post_count=0):
+        if os.path.realpath(path) == os.path.realpath(self.path):
+            raise ApiError("bad-request", f"DB 自身には書き出せません: {path}",
+                           "別のファイル名を指定してください", 2)
         aliases = {}
         for r in self.con.execute(
                 "SELECT antecedent_name, consequent_name FROM tag_aliases"):
             aliases.setdefault(r["consequent_name"], []).append(r["antecedent_name"])
         n = 0
-        with open(path, "w", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh)
-            for r in self.con.execute(
-                    "SELECT name, category, post_count FROM tags"
-                    " WHERE COALESCE(post_count,0) >= ? ORDER BY name",
-                    (int(min_post_count),)):
-                al = ",".join(sorted(aliases.get(r["name"], [])))
-                w.writerow([r["name"], r["category"], r["post_count"], al])
-                n += 1
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)),
+                                   prefix=".export-", suffix=".csv.tmp")
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                for r in self.con.execute(
+                        "SELECT name, category, post_count FROM tags"
+                        " WHERE COALESCE(post_count,0) >= ? ORDER BY name",
+                        (int(min_post_count),)):
+                    al = ",".join(sorted(aliases.get(r["name"], [])))
+                    w.writerow([r["name"], r["category"], r["post_count"], al])
+                    n += 1
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
         return {"path": path, "rows": n}
 
 
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+# 引数名 → (型の説明, 検査)。同じ名前の引数はどのアクションでも同じ型にする。
+ARG_TYPES = {
+    "query": ("文字列", lambda v: isinstance(v, str)),
+    "tag": ("文字列", lambda v: isinstance(v, str)),
+    "path": ("文字列", lambda v: isinstance(v, str)),
+    "tags": ("文字列の配列",
+             lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)),
+    "limit": ("整数", _is_int),
+    "depth": ("整数", _is_int),
+    "min_post_count": ("整数", _is_int),
+    "offset": ("0 以上の整数", lambda v: _is_int(v) and v >= 0),
+    "raw": ("真偽値", lambda v: isinstance(v, bool)),
+}
+
+# action → (必須の引数, 省略できる引数, 実行関数)
 ACTIONS = {
-    "search": ({"query", "limit", "min_post_count"}, lambda d, a: d.search(
+    "search": ({"query"}, {"limit", "min_post_count"}, lambda d, a: d.search(
         a["query"], a.get("limit", 10), a.get("min_post_count"))),
-    "get": ({"tag", "offset", "raw"}, lambda d, a: d.get(
+    "get": ({"tag"}, {"offset", "raw"}, lambda d, a: d.get(
         a["tag"], a.get("offset", 0), a.get("raw", False))),
-    "lookup": ({"tags"}, lambda d, a: d.lookup(a["tags"])),
-    "resolve": ({"tag"}, lambda d, a: d.resolve(a["tag"])),
-    "implications": ({"tag", "depth"}, lambda d, a: d.implications(
+    "lookup": ({"tags"}, set(), lambda d, a: d.lookup(a["tags"])),
+    "resolve": ({"tag"}, set(), lambda d, a: d.resolve(a["tag"])),
+    "implications": ({"tag"}, {"depth"}, lambda d, a: d.implications(
         a["tag"], a.get("depth", 1))),
-    "wiki-links": ({"tag"}, lambda d, a: d.wiki_links(a["tag"])),
-    "status": (set(), lambda d, a: d.status()),
-    "export-csv": ({"path", "min_post_count"}, lambda d, a: d.export_csv(
+    "wiki-links": ({"tag"}, set(), lambda d, a: d.wiki_links(a["tag"])),
+    "status": (set(), set(), lambda d, a: d.status()),
+    "export-csv": (set(), {"path", "min_post_count"}, lambda d, a: d.export_csv(
         a.get("path", "danbooru_tags.csv"), a.get("min_post_count", 0))),
 }
 
 
-def run_request(req):
+def known_action(req):
+    action = req.get("action") if isinstance(req, dict) else None
+    return action if isinstance(action, str) and action in ACTIONS else None
+
+
+def check_export_name(path):
+    """エージェント経由の書き込み先を、カレントディレクトリ直下の .csv に限る。"""
+    if (path != os.path.basename(path) or "\\" in path or "\0" in path
+            or not path.endswith(".csv") or path == ".csv"):
+        raise ApiError("bad-request",
+                       f"path にはカレントディレクトリ直下の .csv ファイル名だけを指定できます: "
+                       f"{path}", "例: danbooru_tags.csv", 2)
+
+
+def parse_args(req, restrict_paths):
     if not isinstance(req, dict) or "action" not in req:
         raise ApiError("bad-request", "action が必要です", "", 2)
-    action = req["action"]
-    if action not in ACTIONS:
-        raise ApiError("bad-request", f"不明な action: {action}", "", 2)
-    allowed, fn = ACTIONS[action]
-    unknown = set(req) - allowed - {"action"}
+    action = known_action(req)
+    if action is None:
+        raise ApiError("bad-request", f"不明な action: {req['action']}", "", 2)
+    required, optional, fn = ACTIONS[action]
+    unknown = set(req) - required - optional - {"action"}
     if unknown:
         raise ApiError("bad-request", f"不明なキー: {sorted(unknown)}", "", 2)
+    args = {k: v for k, v in req.items()
+            if k != "action" and not (v is None and k in optional)}
+    missing = required - set(args)
+    if missing:
+        raise ApiError("bad-request", f"引数が不足しています: {sorted(missing)}", "", 2)
+    for key, value in args.items():
+        label, ok = ARG_TYPES[key]
+        if not ok(value):
+            raise ApiError("bad-request", f"{key} は{label}で指定してください", "", 2)
+    if restrict_paths and "path" in args:
+        check_export_name(args["path"])
+    return action, fn, args
+
+
+def fit_response(env):
+    """応答を MAX_RESPONSE 字に収める。結果が複数なら末尾から、1件なら中のリストを削る。"""
+    text = json.dumps(env, ensure_ascii=False)
+    while len(text) > MAX_RESPONSE and len(env["results"]) > 1:
+        env["results"].pop()
+        env["truncated"] = True
+        text = json.dumps(env, ensure_ascii=False)
+    item = env["results"][0] if env["results"] else None
+    while len(text) > MAX_RESPONSE and isinstance(item, dict):
+        lists = [v for v in item.values() if isinstance(v, list) and v]
+        if not lists:
+            break
+        over = len(text) - MAX_RESPONSE
+        while lists and over > 0:
+            longest = max(lists, key=len)
+            over -= len(json.dumps(longest.pop(), ensure_ascii=False)) + len(", ")
+            if not longest:
+                lists.remove(longest)
+        env["truncated"] = True
+        text = json.dumps(env, ensure_ascii=False)
+
+
+def run_request(req, restrict_paths=True):
+    action, fn, args = parse_args(req, restrict_paths)
+    check_fts5()
     d = Dict()
-    try:
-        result = fn(d, req)
-    except KeyError as e:
-        raise ApiError("bad-request", f"引数が不足しています: {e}", "", 2)
+    result = fn(d, args)
     dbinfo = {"schema_version": SCHEMA_VERSION, "built_at": d.meta.get("built_at")}
     results = result if isinstance(result, list) else [result]
     env = {"ok": True, "action": action, "results": results,
            "truncated": False, "next_offset": None, "db": dbinfo}
     if isinstance(result, dict) and result.get("next_offset") is not None:
         env["next_offset"] = result["next_offset"]
-    text = json.dumps(env, ensure_ascii=False)
-    while len(text) > MAX_RESPONSE and len(env["results"]) > 1:
-        env["results"].pop()
-        env["truncated"] = True
-        text = json.dumps(env, ensure_ascii=False)
+    fit_response(env)
     return env
 
 
-def fail(e, as_json):
+def fail(e, as_json, action=None):
     if as_json:
-        print(json.dumps({"ok": False, "action": None,
+        print(json.dumps({"ok": False, "action": action,
                           "error": {"code": e.code, "message": e.message,
                                     "hint": e.hint}}, ensure_ascii=False))
     else:
@@ -310,8 +389,8 @@ def fail(e, as_json):
 def main():
     argv = sys.argv[1:]
     as_json = "--request-json" in argv
+    action = None
     try:
-        check_fts5()
         if as_json:
             rest = [a for a in argv if a != "--request-json"]
             raw = rest[0] if rest else sys.stdin.read()
@@ -319,6 +398,7 @@ def main():
                 req = json.loads(raw)
             except json.JSONDecodeError as e:
                 raise ApiError("bad-request", f"JSON が読めません: {e}", "", 2)
+            action = known_action(req)
             print(json.dumps(run_request(req), ensure_ascii=False))
             return
         if not argv:
@@ -339,7 +419,8 @@ def main():
                 req = {"action": head, "tag": " ".join(rest)}
         else:
             req = {"action": "search", "query": " ".join(argv)}
-        env = run_request(req)
+        action = req["action"]
+        env = run_request(req, restrict_paths=False)
         for r in env["results"]:
             if req["action"] == "search":
                 print(f"{r['tag']}  [{r['match']}]"
@@ -354,9 +435,9 @@ def main():
         if env["truncated"]:
             print("（結果が上限で切り捨てられました）")
     except ApiError as e:
-        fail(e, as_json)
+        fail(e, as_json, action)
     except Exception as e:  # 予期しない内部エラー
-        fail(ApiError("internal", str(e), "", 1), as_json)
+        fail(ApiError("internal", str(e), "", 1), as_json, action)
 
 
 if __name__ == "__main__":
