@@ -10,7 +10,7 @@ build.py が DB 検査を通した後に行う）。既定は全件取り直し�
 
 - Wiki は番号ページ方式（page=1..N, limit=1000, id で重複排除）。
   本収集の後に、収集開始日の前日以降に更新されたページを取り直して上書きする。
-- tags は ID カーソル（page=b{id}）＋ post_count>=1 の絞り込み
+- tags は ID カーソル（page=b{id}）＋ post_count>1（2件以上）の絞り込み
   （2026-11-17 にカーソルの単調性・非重複を実測確認済み）。
 - aliases / implications は status=active のみ。
 - 429 / 5xx は Retry-After を見て指数バックオフで再試行する。
@@ -116,7 +116,7 @@ def fetch_wiki(ua, max_pages=None):
 
 
 def fetch_tags(ua, max_pages=None):
-    """ID カーソル方式。post_count>=1 に絞る。name で重複排除。"""
+    """ID カーソル方式。post_count>1（2件以上）に絞る。name で重複排除。"""
     by_name = {}
     cursor = None
     pages = 0
