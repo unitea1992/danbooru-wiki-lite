@@ -4,11 +4,11 @@
 
 実行: python3 tests/test_search.py
 """
-import json, os, shutil, sqlite3, stat, subprocess, sys, tempfile
+import contextlib, io, json, os, shutil, sqlite3, stat, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import common, search  # noqa: E402
+import build, common, search  # noqa: E402
 
 WIKI = [
     {"id": 1, "title": "maid", "body": "A maid is a domestic worker.\n\nh4. See also\n\n* [[maid_uniform]]\n* [[apron]]\n\nh4. Posts\n\npost listing here",
@@ -274,6 +274,89 @@ def check_export_csv_guard(tmp, db):
     assert set(os.listdir(work)) == before, set(os.listdir(work)) - before
 
 
+def check_japanese_like_escape(tmp):
+    """日本語部分一致の LIKE で % / _ / \\ がワイルドカードとして扱われない。"""
+    wiki = [
+        {"id": 1, "title": "plain_maid", "body": "", "other_names": ["メイド服"],
+         "is_deleted": False, "updated_at": "2026-01-01T00:00:00Z"},
+        {"id": 2, "title": "percent_maid", "body": "", "other_names": ["メイド100%"],
+         "is_deleted": False, "updated_at": "2026-01-01T00:00:00Z"},
+        {"id": 3, "title": "under_maid", "body": "", "other_names": ["メイド_特注"],
+         "is_deleted": False, "updated_at": "2026-01-01T00:00:00Z"},
+        {"id": 4, "title": "slash_maid", "body": "", "other_names": ["メイド\\別"],
+         "is_deleted": False, "updated_at": "2026-01-01T00:00:00Z"},
+    ]
+    db = build_db(tmp, "like_escape", wiki, [], [], [])
+    assert search_tags(db, "メイド%") == []
+    assert search_tags(db, "100%メイド") == []
+    assert search_tags(db, "メイド100%") == ["percent_maid"]
+    assert search_tags(db, "メイド_") == ["under_maid"]
+    assert search_tags(db, "メイド\\") == ["slash_maid"]
+
+
+def check_build_cleans_up_building(tmp):
+    """build.py の失敗時に .building DB を消し、既存 DB を残す。"""
+    db = build_db(tmp, "cleanup", WIKI, TAGS, ALIASES, IMPLICATIONS)
+    building = db + ".building"
+
+    # 1) wiki_pages が欠けている場合
+    empty_data = os.path.join(tmp, "cleanup_empty_data")
+    os.makedirs(empty_data)
+    p = run([os.path.join(ROOT, "build.py"), "--data-dir", empty_data, "--db", db], cwd=ROOT)
+    assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+    assert not os.path.exists(building)
+    assert request(db, {"action": "status"})["results"][0]["counts"]["wiki"]["count"] == 4
+
+    # 2) 件数検査に失敗した場合
+    small_data = os.path.join(tmp, "cleanup_small_data")
+    write_inputs(small_data, WIKI[:1], TAGS, ALIASES, IMPLICATIONS)
+    p = run([os.path.join(ROOT, "build.py"), "--data-dir", small_data, "--db", db], cwd=ROOT)
+    assert p.returncode == 1 and "件数検査に失敗" in p.stderr, (p.returncode, p.stdout, p.stderr)
+    assert not os.path.exists(building)
+    assert request(db, {"action": "status"})["results"][0]["counts"]["wiki"]["count"] == 4
+
+    # 3) quick_check に失敗した場合
+    full_data = os.path.join(tmp, "cleanup_qc_data")
+    write_inputs(full_data, WIKI, TAGS, ALIASES, IMPLICATIONS)
+
+    class BadQuickCheckCon:
+        def __init__(self, real):
+            self.real = real
+
+        def execute(self, sql, params=()):
+            if sql == "PRAGMA quick_check":
+                class _Cursor:
+                    def fetchone(self):
+                        return ("corrupted",)
+                return _Cursor()
+            return self.real.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+    real_connect = build.sqlite3.connect
+    old_argv = sys.argv
+    stderr = io.StringIO()
+    try:
+        build.sqlite3.connect = lambda path, *a, **kw: (
+            real_connect(path, *a, **kw) if kw.get("uri")
+            else BadQuickCheckCon(real_connect(path, *a, **kw)))
+        sys.argv = ["build.py", "--data-dir", full_data, "--db", db]
+        try:
+            with contextlib.redirect_stderr(stderr):
+                build.main()
+        except SystemExit as e:
+            assert e.code == 1, e.code
+        else:
+            raise AssertionError("quick_check 失敗で終了するはず")
+    finally:
+        build.sqlite3.connect = real_connect
+        sys.argv = old_argv
+    assert "quick_check 失敗" in stderr.getvalue(), stderr.getvalue()
+    assert not os.path.exists(building)
+    assert request(db, {"action": "status"})["results"][0]["counts"]["wiki"]["count"] == 4
+
+
 def check_build_lock(tmp):
     """L-3: 別プロセスがロックを持っている間、build.py は差し替えずに終了する。"""
     data = os.path.join(tmp, "locked_data")
@@ -363,6 +446,8 @@ def main():
     check_response_cap(audit_db)
     check_uri_special_paths(tmp, audit_db)
     check_export_csv_guard(tmp, audit_db)
+    check_japanese_like_escape(tmp)
+    check_build_cleans_up_building(tmp)
     check_build_lock(tmp)
 
     print("ALL TESTS PASSED")

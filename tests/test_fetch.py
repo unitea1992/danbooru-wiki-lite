@@ -226,9 +226,36 @@ def check_fetch_lock():
     assert not [f for f in os.listdir(tmp) if f.endswith(".building")]
 
 
+def check_fetch_tags_filter():
+    """tags 取得は正本仕様どおり search[post_count]=>1 と ID カーソルを使う。"""
+    calls = []
+    pages = [
+        [{"id": 20, "name": "b", "post_count": 10}, {"id": 10, "name": "a", "post_count": 5}],
+        [{"id": 5, "name": "a", "post_count": 6}],
+        [],
+    ]
+
+    def fake_fetch_json(path, params, ua, retries=5):
+        calls.append((path, dict(params)))
+        return pages[len(calls) - 1]
+
+    with Patch(fetch, "fetch_json", fake_fetch_json), \
+            Patch(fetch.time, "sleep", lambda _s: None), \
+            contextlib.redirect_stdout(io.StringIO()):
+        rows = fetch.fetch_tags("ua")
+    assert all(path == "/tags.json" for path, _ in calls), calls
+    assert all(p["search[post_count]"] == ">1" for _, p in calls), calls
+    assert "page" not in calls[0][1], calls[0]
+    assert calls[1][1]["page"] == "b10", calls[1]
+    assert calls[2][1]["page"] == "b5", calls[2]
+    assert rows == [{"id": 5, "name": "a", "post_count": 6},
+                    {"id": 20, "name": "b", "post_count": 10}], rows
+
+
 def main():
     check_refetch_window()
     check_refetch_overrides_by_id()
+    check_fetch_tags_filter()
     check_retry_after_parsing()
     check_retries()
     check_fetch_lock()

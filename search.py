@@ -146,11 +146,14 @@ class Dict:
                     pass
             # 日本語など FTS で拾いにくい語は別名の部分一致でも拾う
             if any(ord(c) > 127 for c in query):
+                escaped = (query.replace("\\", "\\\\")
+                                .replace("%", "\\%")
+                                .replace("_", "\\_"))
                 for r in self.con.execute(
                         """SELECT w.title FROM wiki_other_names n
                            JOIN wiki w ON w.id=n.wiki_id
-                           WHERE n.name LIKE ? AND w.is_deleted=0 LIMIT ?""",
-                        ("%" + query + "%", limit * 3)):
+                           WHERE n.name LIKE ? ESCAPE '\\' AND w.is_deleted=0 LIMIT ?""",
+                        ("%" + escaped + "%", limit * 3)):
                     add(r["title"], "fts")
         return results
 
